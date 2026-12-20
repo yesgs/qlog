@@ -27,7 +27,7 @@ accepted = written + failed + pending
 
 ## 工程检查
 
-需要 Go 1.26.11+；lint 需要 golangci-lint v2，监控配置检查需要 promtool。
+需要 Go 1.26.12+。lint 需要 golangci-lint v2，监控配置检查需要 promtool。
 
 ```bash
 make test             # race 与语句覆盖率
