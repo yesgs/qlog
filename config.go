@@ -24,9 +24,9 @@ var (
 // ErrNilContext reports a Shutdown call without a context.
 var ErrNilContext = errors.New("qlog: nil shutdown context")
 
-// ErrWorkerPanic reports a permanent failure of the background writer.
-// Err and Shutdown return it until the caller replaces the Writer.
-var ErrWorkerPanic = errors.New("qlog: writer stopped after a worker panic")
+// ErrWorkerPanic reports a worker panic that has not yet been followed by a
+// successful recovery write. Shutdown never restarts a panicked worker.
+var ErrWorkerPanic = errors.New("qlog: unresolved worker panic")
 
 const (
 	// Keep one Writer's preallocated buffers within a bounded budget. This is a
@@ -62,7 +62,7 @@ type Config struct {
 	BatchRecords int
 	// FlushInterval is the maximum batching delay when the disk keeps up (default 100ms).
 	FlushInterval time.Duration
-	// RecoveryInterval sets the initial delay after I/O failure (default 100ms).
+	// RecoveryInterval sets the initial delay after I/O failure or panic (default 100ms).
 	// Repeated failures double it up to max(1s, RecoveryInterval). Only the first
 	// new record after the delay attempts recovery. Failed records are not replayed.
 	RecoveryInterval time.Duration

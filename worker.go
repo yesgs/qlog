@@ -135,31 +135,69 @@ func (w *Writer) failWorker(cause any) {
 	err := fmt.Errorf("%w (%T)\n%s", ErrWorkerPanic, cause, debug.Stack())
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.closing = true
+	w.backoffLocked(restarting)
 	w.workerErr = ErrWorkerPanic
 	w.ioStarted = time.Time{}
-	w.recovery = recoveryState{}
-	w.stats.FailedRecords = w.stats.AcceptedRecords - w.stats.WrittenRecords
-	w.stats.FailedBytes = w.stats.AcceptedBytes - w.stats.WrittenBytes
-	w.used, w.count = 0, 0
-	w.read, w.head = w.write, w.tail
-	w.b.data, w.b.lengths = w.b.data[:0], w.b.lengths[:0]
+	s := &w.stats
+	pendingRecords := s.AcceptedRecords - s.WrittenRecords - s.FailedRecords
+	pendingBytes := s.AcceptedBytes - s.WrittenBytes - s.FailedBytes
+	s.WorkerPanics++
+	s.WorkerPanicDroppedRecords += pendingRecords
+	s.WorkerPanicDroppedBytes += pendingBytes
+	s.FailedRecords += pendingRecords
+	s.FailedBytes += pendingBytes
+	w.read, w.write, w.used = 0, 0, 0
+	w.head, w.tail, w.count = 0, 0, 0
+	w.b = batch{data: w.b.data[:0], lengths: w.b.lengths[:0]}
 	w.queueErrorLocked("worker", err)
 }
 
+// Only the supervisor ends the Writer's lifetime. A failed run unwinds all of
+// its timers and file ownership before the same goroutine attempts a restart.
 func (w *Writer) run() {
-	// Set the closed flag before signalling Shutdown waiters. Order matters:
-	// close(diagnostics.stop) fires first (LIFO), then this defer sets the
-	// flag and closes done. Stats() may observe closed=true slightly before
-	// done is closed, which only makes the snapshot more up to date.
 	defer func() {
+		close(w.diagnostics.stop)
 		w.closed.Store(true)
 		close(w.done)
 	}()
-	defer close(w.diagnostics.stop)
+	for w.runWorker() {
+		if !w.waitForRestart() {
+			return
+		}
+	}
+}
+
+func (w *Writer) waitForRestart() bool {
+	// Only this goroutine changes the deadline. A queued wakeup from before
+	// the panic must not shorten backoff, and Shutdown must interrupt it.
+	timer := time.NewTimer(time.Until(w.recovery.next))
+	defer timer.Stop()
+	for {
+		w.mu.Lock()
+		if w.closing {
+			w.mu.Unlock()
+			return false
+		}
+		if !time.Now().Before(w.recovery.next) {
+			w.recovery.phase = degraded
+			w.stats.WorkerRestarts++
+			w.mu.Unlock()
+			return true
+		}
+		w.mu.Unlock()
+		select {
+		case <-timer.C:
+		case <-w.wake:
+		}
+	}
+}
+
+// runWorker returns true only when a panic interrupted this lifetime.
+func (w *Writer) runWorker() (panicked bool) {
 	var current diskFile
 	defer func() {
 		if cause := recover(); cause != nil {
+			panicked = true
 			w.failWorker(cause)
 			// Never sync or publish a possibly damaged segment. A second panic
 			// during best-effort close must not escape or hide the first one.
@@ -179,7 +217,6 @@ func (w *Writer) run() {
 	// Fully written records of the current segment, committed to Sealed* only
 	// after the segment is successfully sealed.
 	var segmentRecords, segmentBytes uint64
-	var sequence uint64
 	force := false
 	for {
 		ready, stop := w.fill(&w.b)
@@ -201,8 +238,8 @@ func (w *Writer) run() {
 		if len(w.b.data) > 0 && (ready || force || w.b.minute != w.now().Unix()/60) {
 			if current == nil {
 				var err error
-				sequence++
-				currentPath = filepath.Join(w.dir, w.segmentName(w.b.minute, sequence))
+				w.sequence++
+				currentPath = filepath.Join(w.dir, w.segmentName(w.b.minute, w.sequence))
 				current, err = w.openFile(currentPath)
 				if err == nil {
 					currentHasData = false
@@ -240,7 +277,7 @@ func (w *Writer) run() {
 			continue
 		}
 		if stop {
-			return
+			return false
 		}
 		select {
 		case <-w.wake:

@@ -21,17 +21,32 @@ func checkPanicMetrics(t *testing.T, w *Writer, failed, diagnosticPanics float64
 	if err != nil {
 		t.Fatal(err)
 	}
-	var gotFailed, gotPanics float64 = -1, -1
-	for _, family := range families {
-		switch family.GetName() {
-		case "qlog_failed":
-			gotFailed = family.Metric[0].GetGauge().GetValue()
-		case "qlog_diagnostic_panics_total":
-			gotPanics = family.Metric[0].GetCounter().GetValue()
-		}
+	s := w.Stats()
+	want := map[string]float64{
+		"qlog_failed":                             failed,
+		"qlog_diagnostic_panics_total":            diagnosticPanics,
+		"qlog_worker_panics_total":                float64(s.WorkerPanics),
+		"qlog_worker_restarts_total":              float64(s.WorkerRestarts),
+		"qlog_worker_panic_dropped_records_total": float64(s.WorkerPanicDroppedRecords),
+		"qlog_worker_panic_dropped_bytes_total":   float64(s.WorkerPanicDroppedBytes),
 	}
-	if gotFailed != failed || gotPanics != diagnosticPanics {
-		t.Fatalf("qlog_failed=%g, diagnostic_panics_total=%g, want %g and %g", gotFailed, gotPanics, failed, diagnosticPanics)
+	for _, family := range families {
+		name := family.GetName()
+		value, ok := want[name]
+		if !ok {
+			continue
+		}
+		got := family.Metric[0].GetCounter().GetValue()
+		if name == "qlog_failed" {
+			got = family.Metric[0].GetGauge().GetValue()
+		}
+		if got != value {
+			t.Errorf("%s = %g, want %g", name, got, value)
+		}
+		delete(want, name)
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing metrics: %v", want)
 	}
 }
 

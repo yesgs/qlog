@@ -1,6 +1,13 @@
 groups:
   - name: qlog
     rules:
+      - alert: QlogWorkerPanic
+        expr: increase(qlog_worker_panics_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: 'qlog 写入协程发生 panic（{{ $labels.instance }}）'
+          description: '日志流 {{ $labels.stream }}（{{ $labels.directory }}）近 5 分钟发生过 panic。请检查 last_operation=worker 的调用栈、丢弃计数和恢复状态。'
       - alert: QlogDiskOperationBlocked
         expr: qlog_io_inflight_seconds > 3
         labels:
@@ -15,7 +22,7 @@ groups:
           severity: warning
         annotations:
           summary: 'qlog 写入故障未恢复（{{ $labels.instance }}）'
-          description: '日志流 {{ $labels.stream }}（{{ $labels.directory }}）故障持续至少 1 分钟。请检查 ERROR 诊断和磁盘状态。若写入协程 panic，需在其退出后重建 Writer。'
+          description: '日志流 {{ $labels.stream }}（{{ $labels.directory }}）故障持续至少 1 分钟。请检查 ERROR 诊断、磁盘状态和恢复尝试次数。'
       - alert: QlogDroppingRecords
         expr: increase(qlog_stream_failed_records_total[5m]) > 0
         for: 2m

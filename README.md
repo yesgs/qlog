@@ -34,7 +34,7 @@ if _, err := w.Write(data); err != nil {
 }
 
 // 退出：先停止上游生产，再等待队列处理完、关闭文件。
-// 普通 I/O 失败由 ERROR 日志和 Stats 报告。写入协程 panic 时返回 ErrWorkerPanic。
+// 普通 I/O 失败由 ERROR 日志和 Stats 报告。关闭时仍未恢复的 panic 返回 ErrWorkerPanic。
 ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 defer cancel()
 return w.Shutdown(ctx)
@@ -77,7 +77,7 @@ return w.Shutdown(ctx)
 | `BatchBytes` | 1 MiB | 写盘批次缓冲上限 |
 | `BatchRecords` | 4096 | 每批记录条数上限 |
 | `FlushInterval` | 100 ms | 磁盘跟得上时，低流量的最大合批等待时间 |
-| `RecoveryInterval` | 100 ms | 首次失败后的等待时间。连续失败时翻倍，默认上限为 1 秒 |
+| `RecoveryInterval` | 100 ms | 首次 I/O 失败或写入协程 panic 后的等待时间。连续失败时翻倍，默认上限为 1 秒 |
 | `ErrorLogger` | 独立 stderr logger | 接收 ERROR 故障诊断和 INFO 恢复汇总，不能回写到同一个 qlog Writer |
 | `SyncEveryBatch` | false | 是否每批 `fsync` 后才计成功 |
 
@@ -104,7 +104,9 @@ return w.Shutdown(ctx)
 - 默认使用独立的 stderr logger。诊断协程不持有队列锁，写盘及 `Shutdown` 均不等待日志处理器。处理器阻塞时，待报告的多次恢复合并为一份汇总，`recoveries` 表示次数。进程立即退出时，尚未完成的诊断可能丢失。
 - 诊断协程捕获 `ErrorLogger` 调用中的 panic，丢弃本次诊断，继续限频处理后续事件。`Stats.DiagnosticPanics` 和 `qlog_diagnostic_panics_total` 统计捕获次数。Unix 默认诊断通过临时文件描述符写入 stderr，管道断开时放弃输出，不改变应用的信号处理。自定义 handler 需自行处理断管、主动退出及其另起协程中的异常。
 - `Err()`、`Stats.Failed` 和 `qlog_failed` 反映未恢复的 I/O 故障或写入协程 panic。正常运行时，打开、写入、同步、关闭、封存分别记录故障，只在对应操作成功后清除。`Err()` 返回最早尚未恢复的错误。清理操作（空文件 Stat、删除空文件、删除已发布分段的 `.active` 名称）失败只计入 `IOErrors` 与 ERROR 诊断。历史 `IOErrors`、`FailedRecords` 和 `FailedBytes` 永久累计。`WriteCalls` / `SyncCalls` 统计实际调用次数，耗时不包含故障冷却。
-- 写入协程发生 panic 时，该 Writer 永久停止接收记录，后续写入返回 `ErrClosed`。尚未确认的批次和队列记录全部计入失败，尽力关闭活动文件，不再尝试封存。`Err()` 和已完成的 `Shutdown` 优先返回 `ErrWorkerPanic`。请检查 `last_operation=worker` 的错误日志，等待旧 Writer 退出后再创建新实例。
+- 写入协程发生 panic 后，原 Writer 自动恢复，调用方可以继续使用原实例。未确认的批次和队列记录全部计入失败，活动文件尽力关闭一次，不再尝试封存。未封存的 `.active` 可能包含此前已写入的日志，需单独检查。已发布文件不受影响。
+- 清理和退避期间，合法的 `Write` 返回 `len(p), nil`，`TryWrite` 返回 `AdmissionDropped`。同一协程在退避结束后重新初始化，沿用原缓冲区和递增分段序号。连续 panic 与 I/O 失败共用退避时间，重启次数不限。只有第一条新日志写入成功（严格模式还需同步成功）才会清除 `ErrWorkerPanic`。无新日志时不会打开空文件。
+- `Shutdown` 会打断重启等待。若关闭时 panic 仍未恢复或排空期间发生 panic，写入协程退出，`Shutdown` 完成后返回 `ErrWorkerPanic`，不会再启动 worker。已恢复的历史 panic 不影响正常关闭。底层文件操作阻塞时仍需等待它返回。
 - 短写/部分写不续写剩余字节，也不重放已写前缀。默认模式只把完整前缀记录计为成功，剩余整条计为失败；`failed_bytes_total` 为失败记录的完整逻辑大小。严格同步模式下，写入或同步失败的整个批次计为失败。`partial_write_bytes_total` 累计异常写调用报告的字节数，非法计数限制在本次请求长度范围内，但不作为记录成功的依据。
 - 故障记录不会自动补回，故障 `.active` 不会自动续写或发布，失败计数也不代表磁盘上绝对没有相关字节。默认模式在轮转或退出时同步/关闭失败，不倒扣之前的 write 成功计数，应结合 ERROR 日志和 `IOErrors` 检查。
 - `Shutdown` 是停止 Writer 的正常入口，可重复、可并发调用。传入 nil context 返回 `ErrNilContext` 且不会停止 Writer。普通 I/O 故障不通过其返回值传播。context 超时或取消只停止当前调用等待，返回对应的 context 错误，后台继续处理，可再次调用等待完成。操作系统阻塞中的 write/fsync 无法被 context 安全中断。诊断输出独立收尾，库不会等待 handler 返回。
@@ -159,6 +161,9 @@ mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 | `qlog_recoveries_total` | 恢复成功次数 |
 | `qlog_degraded_dropped_records_total` | 降级期间在入口直接丢弃的记录数，已计入 `qlog_stream_failed_records_total` |
 | `qlog_io_inflight_seconds` | 当前磁盘操作已经持续的秒数，空闲时为 0 |
+| `qlog_worker_panics_total` | 被 panic 中断的写入循环次数，清理同一分段时再次 panic 不重复计数 |
+| `qlog_worker_restarts_total` | panic 后实际尝试重新启动写入循环的次数，不含首次启动 |
+| `qlog_worker_panic_dropped_records_total`, `qlog_worker_panic_dropped_bytes_total` | panic 时未完成的记录数和规范化字节数，已计入 `Failed*`，不含退避期间入口丢弃的记录 |
 
 查看日志流的每秒写入速率：
 
@@ -174,6 +179,8 @@ rate(qlog_stream_written_bytes_total{stream="request"}[1m])
 其他指标包含队列条数/大小、未完成条数/大小、I/O 错误、写盘/同步调用数及总耗时。CPU 使用 `rate(process_cpu_seconds_total[1m])`（占用的 CPU 核数）；内存使用 `process_resident_memory_bytes` / `go_memstats_heap_alloc_bytes`。进程指标属于整个应用，不是单独某个 Writer。
 
 直接导入 [`monitoring/grafana-dashboard.json`](monitoring/grafana-dashboard.json)，选择 Prometheus 数据源、directory 和 stream；包含流级速率、丢弃速率与丢弃率、队列使用率、已封存速率、进程内存/CPU、队列、I/O 错误以及未恢复故障状态。Prometheus 示例配置 [`monitoring/prometheus.yml`](monitoring/prometheus.yml) 加载同目录的 [`qlog-alerts.yml`](monitoring/qlog-alerts.yml)：`qlog_failed == 1` 持续 1 分钟后触发 `QlogUnresolvedIOFailure`，恢复为 0 后解除，空闲时仍保留故障告警；`qlog_stream_failed_records_total` 在 5 分钟内有增长并持续 2 分钟触发 `QlogDroppingRecords`（覆盖队列满、冷却期丢弃和写失败）；`qlog_queue_bytes / qlog_queue_capacity_bytes > 0.9` 持续 5 分钟触发 `QlogQueueNearCapacity`。告警通知路由由使用方的 Alertmanager 配置。
+
+`QlogWorkerPanic` 在近 5 分钟内检测到 `qlog_worker_panics_total` 增长时触发，即使写入已经恢复也会告警。请检查 `last_operation=worker` 的调用栈和丢弃计数。重启次数增加只代表尝试恢复，可结合 `qlog_degraded` 和 `qlog_recoveries_total` 确认是否已恢复写入。
 
 `QlogDiskOperationBlocked` 在采样到 `qlog_io_inflight_seconds > 3` 时触发，操作完成并再次采样后解除。示例配置每 5 秒抓取和评估一次，短暂阻塞可能落在两次采样之间。
 

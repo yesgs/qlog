@@ -33,8 +33,8 @@ func (w *Writer) recordIOError(operation string, err error) {
 
 func (w *Writer) clearFailure(operation string) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.failures = slices.DeleteFunc(w.failures, func(f ioFailure) bool { return f.operation == operation })
-	w.mu.Unlock()
 }
 
 // recordTransientIOError counts a one-shot failure and emits a diagnostic, but

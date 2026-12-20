@@ -975,6 +975,125 @@
           "mode": "multi"
         }
       }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "写入协程 panic 与重启次数（5 分钟）",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 96
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(qlog_worker_panics_total{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}[5m])",
+          "legendFormat": "panic {{directory}} / {{stream}} / {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "increase(qlog_worker_restarts_total{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}[5m])",
+          "legendFormat": "重启 {{directory}} / {{stream}} / {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "panic 丢弃条数（5 分钟）",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 96
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(qlog_worker_panic_dropped_records_total{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}[5m])",
+          "legendFormat": "丢弃条数 {{directory}} / {{stream}} / {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "panic 丢弃字节（5 分钟）",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 96
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(qlog_worker_panic_dropped_bytes_total{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}[5m])",
+          "legendFormat": "丢弃字节 {{directory}} / {{stream}} / {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
     }
   ]
 }

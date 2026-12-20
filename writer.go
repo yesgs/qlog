@@ -32,7 +32,7 @@ type Writer struct {
 	read, write, used int
 	head, tail, count int
 	closing           bool
-	workerErr         error // Set under mu on panic and immutable after done closes.
+	workerErr         error // Protected by mu until done closes. Cleared on a successful probe.
 	recovery          recoveryState
 	ioStarted         time.Time
 	// closed is set by run before close(done) so Stats() can read it without
@@ -49,7 +49,8 @@ type Writer struct {
 	diagnostics *diagnostics
 	// b is preallocated within the per-Writer budget and owned by run.
 	// The budget cannot prevent a process-wide out-of-memory failure.
-	b batch
+	b        batch
+	sequence uint64 // Worker-owned segment number, preserved across restarts.
 }
 
 // New validates configuration and starts one worker. Directory creation is lazy,
@@ -129,7 +130,7 @@ func (w *Writer) TryWrite(original []byte) (int, Admission, error) {
 	// While a recovery record is queued or being written, all other producers
 	// drop immediately. No payload copy, disk operation or worker wakeup.
 	r := &w.recovery
-	if r.phase != healthy && (r.phase == recovering || w.count != 0 || time.Now().Before(r.next)) {
+	if r.phase != healthy && (r.phase != degraded || w.count != 0 || time.Now().Before(r.next)) {
 		w.stats.FailedRecords++
 		w.stats.FailedBytes += uint64(size)
 		w.stats.DegradedDroppedRecords++
@@ -179,7 +180,8 @@ func (w *Writer) signalLocked() {
 
 // Shutdown stops admission, resolves queued records, and closes the current file.
 // Healthy files are synced and sealed; damaged files remain .active.
-// Ordinary I/O errors are logged and counted. A worker panic returns ErrWorkerPanic.
+// Ordinary I/O errors are logged and counted. An unresolved worker panic returns
+// ErrWorkerPanic. Shutdown interrupts restart backoff and prevents new restarts.
 // Diagnostics finish independently; Shutdown never waits for a logging handler.
 // Calls are idempotent and concurrent-safe. A deadline only limits the caller's
 // wait: background draining continues; call Shutdown again to await it.

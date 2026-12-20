@@ -2,6 +2,31 @@ rule_files:
   - qlog-alerts.yml
 evaluation_interval: 1m
 tests:
+  - name: worker panic remains visible after a successful restart
+    interval: 1m
+    input_series:
+      - series: 'qlog_worker_panics_total{instance="localhost:9090",directory="/data/request",stream="request"}'
+        values: '0 0 1 1 1 1 1 1'
+      - series: 'qlog_failed{instance="localhost:9090",directory="/data/request",stream="request"}'
+        values: '0 0 1 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: QlogWorkerPanic
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: QlogWorkerPanic
+        exp_alerts:
+          - exp_labels:
+              instance: localhost:9090
+              directory: /data/request
+              stream: request
+              severity: warning
+            exp_annotations:
+              summary: 'qlog 写入协程发生 panic（localhost:9090）'
+              description: '日志流 request（/data/request）近 5 分钟发生过 panic。请检查 last_operation=worker 的调用栈、丢弃计数和恢复状态。'
+      - eval_time: 7m
+        alertname: QlogWorkerPanic
+        exp_alerts: []
   - name: disk operation over three seconds fires and clears after completion
     interval: 1m
     input_series:
@@ -47,7 +72,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: 'qlog 写入故障未恢复（localhost:9090）'
-              description: '日志流 request（/data/request）故障持续至少 1 分钟。请检查 ERROR 诊断和磁盘状态。若写入协程 panic，需在其退出后重建 Writer。'
+              description: '日志流 request（/data/request）故障持续至少 1 分钟。请检查 ERROR 诊断、磁盘状态和恢复尝试次数。'
       - eval_time: 3m
         alertname: QlogUnresolvedIOFailure
         exp_alerts:
@@ -58,7 +83,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: 'qlog 写入故障未恢复（localhost:9090）'
-              description: '日志流 request（/data/request）故障持续至少 1 分钟。请检查 ERROR 诊断和磁盘状态。若写入协程 panic，需在其退出后重建 Writer。'
+              description: '日志流 request（/data/request）故障持续至少 1 分钟。请检查 ERROR 诊断、磁盘状态和恢复尝试次数。'
       - eval_time: 4m
         alertname: QlogUnresolvedIOFailure
         exp_alerts: []

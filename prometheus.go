@@ -53,7 +53,11 @@ func NewCollector(w *Writer) *Collector {
 	add("pending_bytes", "Accepted bytes not yet resolved, including the batch.", prometheus.GaugeValue, func(s Stats) float64 { return float64(s.PendingBytes) })
 	add("io_errors_total", "Open, write, sync, close, seal or segment cleanup errors, including recovered errors.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.IOErrors) })
 	add("diagnostic_panics_total", "Panics recovered while reporting diagnostics.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.DiagnosticPanics) })
-	add("degraded", "One during I/O backoff and recovery attempts.", prometheus.GaugeValue, func(s Stats) float64 {
+	add("worker_panics_total", "Worker lifetimes interrupted by a panic.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.WorkerPanics) })
+	add("worker_restarts_total", "Worker restart attempts after a panic.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.WorkerRestarts) })
+	add("worker_panic_dropped_records_total", "Pending records discarded after a worker panic.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.WorkerPanicDroppedRecords) })
+	add("worker_panic_dropped_bytes_total", "Pending normalized bytes discarded after a worker panic.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.WorkerPanicDroppedBytes) })
+	add("degraded", "One during backoff, worker restart and recovery attempts.", prometheus.GaugeValue, func(s Stats) float64 {
 		if s.Degraded {
 			return 1
 		}
@@ -68,7 +72,7 @@ func NewCollector(w *Writer) *Collector {
 	add("sync_calls_total", "File sync calls.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.SyncCalls) })
 	add("sync_seconds_total", "Time spent in file sync calls.", prometheus.CounterValue, func(s Stats) float64 { return s.SyncSeconds })
 	add("partial_write_bytes_total", "Bytes reported by writes that returned an error or short count.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.PartialWriteBytes) })
-	add("failed", "One while an I/O failure is unresolved or the worker has stopped after a panic.", prometheus.GaugeValue, func(s Stats) float64 {
+	add("failed", "One while an I/O failure or worker panic is unresolved.", prometheus.GaugeValue, func(s Stats) float64 {
 		if s.Failed {
 			return 1
 		}

@@ -32,25 +32,29 @@ type Counters struct {
 // Pending includes both the queue and the batch.
 type Stats struct {
 	Counters
-	QueueRecords           int
-	QueueBytes             int
-	PendingRecords         uint64
-	PendingBytes           uint64
-	IOErrors               uint64  // Counts every I/O error, including failures followed by later recovery.
-	IOInflightSeconds      float64 // Elapsed time of the current disk operation, zero when idle.
-	Degraded               bool    // Admission is restricted, including during a recovery attempt.
-	RecoveryAttempts       uint64  // New records used to try a fresh segment after backoff.
-	Recoveries             uint64  // Recovery attempts that successfully wrote their batch.
-	DegradedDroppedRecords uint64  // Records discarded directly at admission while degraded.
-	DiagnosticPanics       uint64  // Panics recovered from ErrorLogger on the reporter goroutine.
-	WriteCalls             uint64
-	WriteSeconds           float64
-	SyncCalls              uint64
-	SyncSeconds            float64
-	PartialWriteBytes      uint64
-	Closing                bool // Shutdown or a worker panic has stopped admission.
-	Closed                 bool // The background worker has exited.
-	Failed                 bool // Unresolved I/O failure or a permanently stopped worker after panic.
+	QueueRecords              int
+	QueueBytes                int
+	PendingRecords            uint64
+	PendingBytes              uint64
+	IOErrors                  uint64  // Counts every I/O error, including failures followed by later recovery.
+	IOInflightSeconds         float64 // Elapsed time of the current disk operation, zero when idle.
+	Degraded                  bool    // Admission is restricted, including during a recovery attempt.
+	RecoveryAttempts          uint64  // New records used to try a fresh segment after backoff.
+	Recoveries                uint64  // Recovery attempts that successfully wrote their batch.
+	DegradedDroppedRecords    uint64  // Records discarded directly at admission while degraded.
+	DiagnosticPanics          uint64  // Panics recovered from ErrorLogger on the reporter goroutine.
+	WorkerPanics              uint64  // Worker lifetimes interrupted by a panic.
+	WorkerRestarts            uint64  // Restart attempts, excluding initial startup.
+	WorkerPanicDroppedRecords uint64  // Pending records abandoned at panic, included in FailedRecords.
+	WorkerPanicDroppedBytes   uint64  // Corresponding normalized bytes, included in FailedBytes.
+	WriteCalls                uint64
+	WriteSeconds              float64
+	SyncCalls                 uint64
+	SyncSeconds               float64
+	PartialWriteBytes         uint64
+	Closing                   bool // Shutdown has stopped admission.
+	Closed                    bool // The worker supervisor has exited.
+	Failed                    bool // Unresolved I/O failure or worker panic.
 }
 
 // Stats returns a snapshot suitable for health checks and monitoring.
@@ -73,7 +77,7 @@ func (w *Writer) Stats() Stats {
 	return s
 }
 
-// Err returns ErrWorkerPanic if the worker panicked. Otherwise it returns the
+// Err returns ErrWorkerPanic until a recovery write succeeds. Otherwise it returns the
 // oldest unresolved I/O failure, or nil. Only success of the same operation
 // clears its failure. Ordinary I/O failures temporarily restrict admission.
 // Historical errors and discarded records remain in Stats. It is safe concurrently.
