@@ -98,6 +98,7 @@ func TestConfigValidation(t *testing.T) {
 		change func(*Config)
 	}{
 		{"base", func(c *Config) { c.BaseDir = "" }}, {"empty name", func(c *Config) { c.Name = "" }},
+		{"invalid UTF-8 directory", func(c *Config) { c.BaseDir = "logs-\xff" }},
 		{"traversal", func(c *Config) { c.Name = "../x" }}, {"dot", func(c *Config) { c.Name = "." }},
 		{"backslash", func(c *Config) { c.Name = "a\\b" }}, {"windows punctuation", func(c *Config) { c.Name = "a:b" }},
 		{"reserved name", func(c *Config) { c.Name = "CON.log" }}, {"control character", func(c *Config) { c.Name = "a\x00b" }},

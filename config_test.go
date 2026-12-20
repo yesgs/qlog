@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -90,6 +91,20 @@ func TestBufferMemoryBudget(t *testing.T) {
 				t.Fatalf("expected memory budget error: %v", err)
 			}
 		})
+	}
+}
+
+func TestRelativeBaseDirWithInvalidUTF8WorkingDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires byte-oriented directory names")
+	}
+	dir := filepath.Join(t.TempDir(), "cwd-\xff")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Skipf("filesystem does not support non-UTF-8 paths: %v", err)
+	}
+	t.Chdir(dir)
+	if _, err := (Config{BaseDir: ".", Name: "request"}).normalized(); err == nil {
+		t.Fatal("accepted invalid UTF-8 in the resolved directory")
 	}
 }
 

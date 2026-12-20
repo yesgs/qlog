@@ -1,11 +1,13 @@
 package qlog
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,12 +21,14 @@ type ioFailure struct {
 // Keep at most one unresolved failure for each internal I/O operation.
 func (w *Writer) recordIOError(operation string, err error) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+	first := w.recovery.phase == healthy
+	w.degradeLocked()
 	w.stats.IOErrors++
 	if !slices.ContainsFunc(w.failures, func(f ioFailure) bool { return f.operation == operation }) {
 		w.failures = append(w.failures, ioFailure{operation, fmt.Errorf("qlog: %s: %w", operation, err)})
 	}
-	w.queueErrorLocked(operation, err)
-	w.mu.Unlock()
+	w.diagnostics.record(operation, err, w.stats.FailedRecords, w.stats.FailedBytes, first)
 }
 
 func (w *Writer) clearFailure(operation string) {
@@ -39,12 +43,15 @@ func (w *Writer) clearFailure(operation string) {
 // them, so treating them as persistent keeps the failure alert firing forever.
 func (w *Writer) recordTransientIOError(operation string, err error) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.stats.IOErrors++
 	w.queueErrorLocked(operation, err)
-	w.mu.Unlock()
 }
 
 func (w *Writer) firstFailureLocked() error {
+	if w.workerErr != nil {
+		return w.workerErr
+	}
 	if len(w.failures) == 0 {
 		return nil
 	}
@@ -52,7 +59,12 @@ func (w *Writer) firstFailureLocked() error {
 }
 
 func (w *Writer) queueErrorLocked(operation string, err error) {
-	w.diagnostics.record(operation, err, w.stats.FailedRecords, w.stats.FailedBytes)
+	w.diagnostics.record(operation, err, w.stats.FailedRecords, w.stats.FailedBytes, operation == "worker")
+}
+
+type recoveryReport struct {
+	duration              time.Duration
+	records, bytes, count uint64
 }
 
 // The reporter owns only a bounded summary, logger and labels, never the Writer
@@ -64,6 +76,11 @@ type diagnostics struct {
 	operation                  string
 	err                        error
 	events                     uint64
+	urgent                     bool
+	recovery                   recoveryReport
+	lastWasRecovery            bool
+	nextError                  time.Time // reporter only
+	panics                     atomic.Uint64
 	failedRecords, failedBytes uint64
 	wake, stop, done           chan struct{}
 }
@@ -77,17 +94,35 @@ func newDiagnostics(logger *slog.Logger, dir, stream string) *diagnostics {
 	return d
 }
 
-func (d *diagnostics) record(operation string, err error, failedRecords, failedBytes uint64) {
+func (d *diagnostics) record(operation string, err error, failedRecords, failedBytes uint64, urgent bool) {
 	d.mu.Lock()
 	first := d.events == 0
+	d.urgent = d.urgent || urgent
+	d.lastWasRecovery = false
 	d.operation, d.err = operation, err
 	d.events++
 	d.failedRecords, d.failedBytes = failedRecords, failedBytes
 	d.mu.Unlock()
 	// One wakeup per pending summary, even when producers discard continuously.
-	if !first {
-		return
+	if first || urgent {
+		d.notify()
 	}
+}
+
+func (d *diagnostics) recovered(report recoveryReport) {
+	d.mu.Lock()
+	// Coalesce while a handler is blocked. Never queue an unbounded list of
+	// transitions or retain the Writer in the reporter.
+	d.recovery.count++
+	d.recovery.duration += report.duration
+	d.recovery.records += report.records
+	d.recovery.bytes += report.bytes
+	d.lastWasRecovery = true
+	d.mu.Unlock()
+	d.notify()
+}
+
+func (d *diagnostics) notify() {
 	select {
 	case d.wake <- struct{}{}:
 	default:
@@ -99,42 +134,67 @@ func (d *diagnostics) run() {
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
-	var next time.Time
 	for {
 		select {
 		case <-d.stop:
-			d.emit()
+			d.emit(true)
 			return
 		case <-d.wake:
 		case <-timer.C:
 		}
-		if delay := time.Until(next); delay > 0 {
+		if delay := d.emit(false); delay > 0 {
 			timer.Reset(delay)
-			continue
-		}
-		if d.emit() {
-			next = time.Now().Add(time.Second)
 		}
 	}
 }
 
-func (d *diagnostics) emit() bool {
+func (d *diagnostics) emit(stopping bool) time.Duration {
 	d.mu.Lock()
-	if d.events == 0 {
+	report := d.recovery
+	delay := time.Until(d.nextError)
+	if !stopping && !d.urgent && report.count == 0 && delay > 0 {
 		d.mu.Unlock()
-		return false
+		return delay
 	}
+	// A blocked handler may have fallen behind by an entire outage. Preserve
+	// the latest transition so an old INFO never follows a fresh failure.
+	recoveryLast := d.lastWasRecovery
+	emitError := d.events > 0 && (d.urgent || delay <= 0 || !recoveryLast)
 	operation, err, events := d.operation, d.err, d.events
 	failedRecords, failedBytes := d.failedRecords, d.failedBytes
 	d.operation, d.err, d.events = "", nil, 0
+	d.urgent, d.recovery = false, recoveryReport{}
 	d.mu.Unlock()
-	// Field names emphasise that operation/error reflect only the most recent
-	// event while events and counters are cumulative over the period since the
-	// previous emit. This avoids the reading "N failures, all of type X" when N
-	// actually aggregates open + write + discard events across different operations.
-	d.logger.Error("qlog: logging failure; records may be discarded",
-		"directory", d.dir, "stream", d.stream, "last_operation", operation,
-		"error", err, "diagnostic_events", events,
-		"cumulative_failed_records", failedRecords, "cumulative_failed_bytes", failedBytes)
-	return true
+	if report.count > 0 && !recoveryLast {
+		d.logRecovery(report)
+	}
+	if emitError {
+		d.log(slog.LevelError, "qlog: logging failure; records may be discarded",
+			"directory", d.dir, "stream", d.stream, "last_operation", operation,
+			"error", err, "diagnostic_events", events,
+			"cumulative_failed_records", failedRecords, "cumulative_failed_bytes", failedBytes)
+		d.nextError = time.Now().Add(10 * time.Second)
+	}
+	if report.count > 0 && recoveryLast {
+		d.logRecovery(report)
+	}
+	return 0
+}
+
+func (d *diagnostics) logRecovery(report recoveryReport) {
+	d.log(slog.LevelInfo, "qlog: writing resumed",
+		"directory", d.dir, "stream", d.stream, "recoveries", report.count,
+		"degraded_seconds", report.duration.Seconds(),
+		"failed_records", report.records, "failed_bytes", report.bytes)
+}
+
+func (d *diagnostics) log(level slog.Level, msg string, args ...any) {
+	// The handler belongs to the caller. Isolate each invocation, including
+	// the final flush, and rate-limit failed attempts just like successful ones.
+	defer func() {
+		if recover() != nil {
+			d.panics.Add(1)
+		}
+	}()
+	d.logger.Log(context.Background(), level, msg, args...)
 }

@@ -32,6 +32,9 @@ type Writer struct {
 	read, write, used int
 	head, tail, count int
 	closing           bool
+	workerErr         error // Set under mu on panic and immutable after done closes.
+	recovery          recoveryState
+	ioStarted         time.Time
 	// closed is set by run before close(done) so Stats() can read it without
 	// a channel receive inside the mutex.
 	closed      atomic.Bool
@@ -44,9 +47,8 @@ type Writer struct {
 	seal        func(string) error
 	id          string
 	diagnostics *diagnostics
-	// b is owned exclusively by the run goroutine; allocated in newWriter so
-	// that an OOM surfaces as a constructor error rather than a goroutine panic
-	// that closes done and makes a concurrent Shutdown return nil.
+	// b is preallocated within the per-Writer budget and owned by run.
+	// The budget cannot prevent a process-wide out-of-memory failure.
 	b batch
 }
 
@@ -90,8 +92,8 @@ type Admission int
 const (
 	// AdmissionQueued means the record was copied into the bounded queue.
 	AdmissionQueued Admission = iota
-	// AdmissionDropped means the record was discarded (queue full or recovery
-	// cooldown). Callers that care about loss should retry or count it.
+	// AdmissionDropped means the record was discarded due to a full queue,
+	// backoff or an in-flight recovery attempt.
 	AdmissionDropped
 	// AdmissionRejected means the call returned an error (closed / oversized).
 	AdmissionRejected
@@ -124,6 +126,15 @@ func (w *Writer) TryWrite(original []byte) (int, Admission, error) {
 		return 0, AdmissionRejected, err
 	}
 	w.recordAttemptLocked(size, nil)
+	// While a recovery record is queued or being written, all other producers
+	// drop immediately. No payload copy, disk operation or worker wakeup.
+	r := &w.recovery
+	if r.phase != healthy && (r.phase == recovering || w.count != 0 || time.Now().Before(r.next)) {
+		w.stats.FailedRecords++
+		w.stats.FailedBytes += uint64(size)
+		w.stats.DegradedDroppedRecords++
+		return len(original), AdmissionDropped, nil
+	}
 	if w.count == len(w.records) || size > len(w.ring)-w.used {
 		w.stats.FailedRecords++
 		w.stats.FailedBytes += uint64(size)
@@ -143,7 +154,7 @@ func (w *Writer) TryWrite(original []byte) (int, Admission, error) {
 }
 
 // Write implements io.Writer. A nil error means the library handled the
-// record, NOT that it was queued or persisted: queue overflow still returns
+// record, NOT that it was queued or persisted: overload and degraded drops return
 // len(p), nil. Use TryWrite when the caller must know whether a record was
 // discarded.
 func (w *Writer) Write(p []byte) (int, error) {
@@ -168,7 +179,7 @@ func (w *Writer) signalLocked() {
 
 // Shutdown stops admission, resolves queued records, and closes the current file.
 // Healthy files are synced and sealed; damaged files remain .active.
-// I/O errors are logged and counted, not returned. Only context errors are returned.
+// Ordinary I/O errors are logged and counted. A worker panic returns ErrWorkerPanic.
 // Diagnostics finish independently; Shutdown never waits for a logging handler.
 // Calls are idempotent and concurrent-safe. A deadline only limits the caller's
 // wait: background draining continues; call Shutdown again to await it.
@@ -186,12 +197,12 @@ func (w *Writer) Shutdown(ctx context.Context) error {
 	w.mu.Unlock()
 	select {
 	case <-w.done:
-		return nil
+		return w.workerErr
 	case <-ctx.Done():
 		// Prefer a completed worker if it races with context cancellation.
 		select {
 		case <-w.done:
-			return nil
+			return w.workerErr
 		default:
 			return ctx.Err()
 		}

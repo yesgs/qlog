@@ -27,13 +27,13 @@ func NewCollector(w *Writer) *Collector {
 	c := &Collector{writer: w, counters: []counterMetric{
 		{name: "received_records_total", help: "Completed admission attempts in records.", value: func(s Counters) uint64 { return s.ReceivedRecords }},
 		{name: "received_bytes_total", help: "Completed admission attempts in normalized bytes.", value: func(s Counters) uint64 { return s.ReceivedBytes }},
-		{name: "accepted_records_total", help: "Records handled, including queue-overflow discards.", value: func(s Counters) uint64 { return s.AcceptedRecords }},
-		{name: "accepted_bytes_total", help: "Normalized bytes handled, including queue-overflow discards.", value: func(s Counters) uint64 { return s.AcceptedBytes }},
+		{name: "accepted_records_total", help: "Records handled, including overflow and degraded drops.", value: func(s Counters) uint64 { return s.AcceptedRecords }},
+		{name: "accepted_bytes_total", help: "Normalized bytes handled, including overflow and degraded drops.", value: func(s Counters) uint64 { return s.AcceptedBytes }},
 		{name: "written_records_total", help: "Complete records successfully written.", value: func(s Counters) uint64 { return s.WrittenRecords }},
 		{name: "written_bytes_total", help: "Bytes belonging to complete successfully written records.", value: func(s Counters) uint64 { return s.WrittenBytes }},
 		{name: "sealed_records_total", help: "Records in segments published as .log after sync, close and seal.", value: func(s Counters) uint64 { return s.SealedRecords }},
 		{name: "sealed_bytes_total", help: "Bytes in segments published as .log after sync, close and seal.", value: func(s Counters) uint64 { return s.SealedBytes }},
-		{name: "failed_records_total", help: "Records discarded on queue overflow or failed background writing.", value: func(s Counters) uint64 { return s.FailedRecords }},
+		{name: "failed_records_total", help: "Records lost to overflow, degradation or background failures.", value: func(s Counters) uint64 { return s.FailedRecords }},
 		{name: "failed_bytes_total", help: "Full logical bytes of discarded or failed records.", value: func(s Counters) uint64 { return s.FailedBytes }},
 		{name: "rejected_records_total", help: "Admission attempts rejected before entering the queue.", value: func(s Counters) uint64 { return s.RejectedRecords }},
 		{name: "rejected_bytes_total", help: "Normalized bytes rejected before entering the queue.", value: func(s Counters) uint64 { return s.RejectedBytes }},
@@ -52,12 +52,23 @@ func NewCollector(w *Writer) *Collector {
 	add("pending_records", "Accepted records not yet resolved, including the batch.", prometheus.GaugeValue, func(s Stats) float64 { return float64(s.PendingRecords) })
 	add("pending_bytes", "Accepted bytes not yet resolved, including the batch.", prometheus.GaugeValue, func(s Stats) float64 { return float64(s.PendingBytes) })
 	add("io_errors_total", "Open, write, sync, close, seal or segment cleanup errors, including recovered errors.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.IOErrors) })
+	add("diagnostic_panics_total", "Panics recovered while reporting diagnostics.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.DiagnosticPanics) })
+	add("degraded", "One during I/O backoff and recovery attempts.", prometheus.GaugeValue, func(s Stats) float64 {
+		if s.Degraded {
+			return 1
+		}
+		return 0
+	})
+	add("recovery_attempts_total", "Fresh segments attempted after I/O backoff.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.RecoveryAttempts) })
+	add("recoveries_total", "Successful writes that restored admission.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.Recoveries) })
+	add("degraded_dropped_records_total", "Records dropped directly at admission during degradation.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.DegradedDroppedRecords) })
+	add("io_inflight_seconds", "Elapsed time of the current disk operation, zero when idle.", prometheus.GaugeValue, func(s Stats) float64 { return s.IOInflightSeconds })
 	add("write_calls_total", "File write calls.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.WriteCalls) })
 	add("write_seconds_total", "Time spent in file write calls.", prometheus.CounterValue, func(s Stats) float64 { return s.WriteSeconds })
 	add("sync_calls_total", "File sync calls.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.SyncCalls) })
 	add("sync_seconds_total", "Time spent in file sync calls.", prometheus.CounterValue, func(s Stats) float64 { return s.SyncSeconds })
 	add("partial_write_bytes_total", "Bytes reported by writes that returned an error or short count.", prometheus.CounterValue, func(s Stats) float64 { return float64(s.PartialWriteBytes) })
-	add("failed", "One while any I/O operation has not recovered; only success of the same operation clears its failure.", prometheus.GaugeValue, func(s Stats) float64 {
+	add("failed", "One while an I/O failure is unresolved or the worker has stopped after a panic.", prometheus.GaugeValue, func(s Stats) float64 {
 		if s.Failed {
 			return 1
 		}
@@ -81,9 +92,17 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	s := c.writer.Stats()
 	for _, m := range c.counters {
-		ch <- prometheus.MustNewConstMetric(m.stream, prometheus.CounterValue, float64(m.value(s.Counters)))
+		ch <- constMetric(m.stream, prometheus.CounterValue, float64(m.value(s.Counters)))
 	}
 	for _, m := range c.scalars {
-		ch <- prometheus.MustNewConstMetric(m.desc, m.kind, m.value(s))
+		ch <- constMetric(m.desc, m.kind, m.value(s))
 	}
+}
+
+func constMetric(desc *prometheus.Desc, kind prometheus.ValueType, value float64) prometheus.Metric {
+	m, err := prometheus.NewConstMetric(desc, kind, value)
+	if err != nil {
+		return prometheus.NewInvalidMetric(desc, err)
+	}
+	return m
 }

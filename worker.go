@@ -2,8 +2,10 @@ package qlog
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 )
 
@@ -57,13 +59,21 @@ func (w *Writer) fill(b *batch) (ready, stop bool) {
 	w.used -= size
 	w.head = head
 	w.count -= taken
+	// The sole record accepted after backoff is flushed immediately, even
+	// when FlushInterval is long. Transition before reopening the queue.
+	if w.recovery.phase == degraded && taken != 0 {
+		w.recovery.phase = recovering
+		w.stats.RecoveryAttempts++
+		ready = true
+	}
 	return ready || len(b.data) == cap(b.data) || len(b.lengths) == cap(b.lengths) || w.closing, w.closing && w.count == 0
 }
 
 // records/bytes count the fully written records of this segment. They are
 // committed to Sealed* only when sync, close and .log publication succeed, so bytes
 // written into a damaged .active segment are never reported as transferable.
-func (w *Writer) closeFile(f diskFile, path string, healthy, hasData bool, records, bytes uint64) bool {
+func (w *Writer) closeFile(current *diskFile, path string, healthy, hasData bool, records, bytes uint64) bool {
+	f := *current
 	// A failed write/sync makes the segment unsafe to publish even if a later
 	// sync succeeds. Close it once and leave its .active name for inspection.
 	if healthy && w.syncFile(f) != nil {
@@ -72,7 +82,9 @@ func (w *Writer) closeFile(f diskFile, path string, healthy, hasData bool, recor
 	var empty os.FileInfo
 	if !healthy && !hasData {
 		if file, ok := f.(interface{ Stat() (os.FileInfo, error) }); ok {
+			w.startIO()
 			info, err := file.Stat()
+			w.finishIO()
 			if err != nil {
 				w.recordTransientIOError("cleanup", err)
 			} else if info.Mode().IsRegular() && info.Size() == 0 {
@@ -81,19 +93,21 @@ func (w *Writer) closeFile(f diskFile, path string, healthy, hasData bool, recor
 		}
 	}
 	// Never retry Close: the descriptor may have been released despite the error.
-	if err := f.Close(); err != nil {
+	// Disarm panic cleanup before calling Close, even if Close itself panics.
+	*current = nil
+	if err := w.runIO(f.Close); err != nil {
 		w.recordIOError("close", err)
 		healthy = false
 	} else {
 		w.clearFailure("close")
 		if empty != nil {
-			if err := removeEmptyLogFile(path, empty); err != nil {
+			if err := w.runIO(func() error { return removeEmptyLogFile(path, empty) }); err != nil {
 				w.recordTransientIOError("cleanup", err)
 			}
 		}
 	}
 	if healthy {
-		if err := w.seal(path); err != nil {
+		if err := w.runIO(func() error { return w.seal(path) }); err != nil {
 			var cleanupErr *sealCleanupError
 			if !errors.As(err, &cleanupErr) {
 				w.recordIOError("seal", err)
@@ -114,6 +128,25 @@ func untilNextMinute(now time.Time) time.Duration {
 	return now.Truncate(time.Minute).Add(time.Minute).Sub(now)
 }
 
+// A panic can interrupt fill or a disk operation at any point. Use the
+// admission totals instead of inspecting potentially incomplete queue slots.
+func (w *Writer) failWorker(cause any) {
+	// Avoid invoking Error or String on an arbitrary panic value.
+	err := fmt.Errorf("%w (%T)\n%s", ErrWorkerPanic, cause, debug.Stack())
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closing = true
+	w.workerErr = ErrWorkerPanic
+	w.ioStarted = time.Time{}
+	w.recovery = recoveryState{}
+	w.stats.FailedRecords = w.stats.AcceptedRecords - w.stats.WrittenRecords
+	w.stats.FailedBytes = w.stats.AcceptedBytes - w.stats.WrittenBytes
+	w.used, w.count = 0, 0
+	w.read, w.head = w.write, w.tail
+	w.b.data, w.b.lengths = w.b.data[:0], w.b.lengths[:0]
+	w.queueErrorLocked("worker", err)
+}
+
 func (w *Writer) run() {
 	// Set the closed flag before signalling Shutdown waiters. Order matters:
 	// close(diagnostics.stop) fires first (LIFO), then this defer sets the
@@ -124,11 +157,22 @@ func (w *Writer) run() {
 		close(w.done)
 	}()
 	defer close(w.diagnostics.stop)
+	var current diskFile
+	defer func() {
+		if cause := recover(); cause != nil {
+			w.failWorker(cause)
+			// Never sync or publish a possibly damaged segment. A second panic
+			// during best-effort close must not escape or hide the first one.
+			if current != nil {
+				defer func() { _ = recover() }()
+				_ = w.runIO(current.Close)
+			}
+		}
+	}()
 	ticker := time.NewTicker(w.cfg.FlushInterval)
 	defer ticker.Stop()
 	rotation := time.NewTimer(untilNextMinute(w.now()))
 	defer rotation.Stop()
-	var current diskFile
 	var currentPath string
 	var currentMinute int64
 	var currentHasData bool
@@ -136,13 +180,6 @@ func (w *Writer) run() {
 	// after the segment is successfully sealed.
 	var segmentRecords, segmentBytes uint64
 	var sequence uint64
-	// RecoverAfter and the cooldown check use time.Now (wall clock), not w.now:
-	// I/O recovery is a physical-time behaviour and must not be governed by the
-	// injectable admission clock. Tests drive recovery by setting RecoveryInterval
-	// small, not by advancing w.now. Large RecoveryInterval does not retain
-	// records during cooldown: batches are consumed and discarded continuously
-	// until the cooldown elapses (see README).
-	var recoverAfter time.Time
 	force := false
 	for {
 		ready, stop := w.fill(&w.b)
@@ -150,15 +187,19 @@ func (w *Writer) run() {
 		// completes this segment. A racing producer always gets a new segment.
 		if current != nil && ((len(w.b.data) > 0 && w.b.minute != currentMinute) ||
 			(len(w.b.data) == 0 && (stop || w.now().Unix()/60 != currentMinute))) {
-			if !w.closeFile(current, currentPath, true, currentHasData, segmentRecords, segmentBytes) {
-				recoverAfter = time.Now().Add(w.cfg.RecoveryInterval)
+			if !w.closeFile(&current, currentPath, true, currentHasData, segmentRecords, segmentBytes) {
+				// A failed rotation may already have copied the next minute's
+				// batch. Drop it before accepting a fresh recovery attempt.
+				w.resolve(w.b.lengths, 0, false)
+				w.b.data, w.b.lengths = w.b.data[:0], w.b.lengths[:0]
+				force = false
+				continue
 			}
-			current = nil
 		}
 		// I/O can span a minute boundary and opening rearms the rotation timer.
 		// Drain a batch from another minute without waiting for the next tick.
 		if len(w.b.data) > 0 && (ready || force || w.b.minute != w.now().Unix()/60) {
-			if current == nil && !time.Now().Before(recoverAfter) {
+			if current == nil {
 				var err error
 				sequence++
 				currentPath = filepath.Join(w.dir, w.segmentName(w.b.minute, sequence))
@@ -168,8 +209,6 @@ func (w *Writer) run() {
 					currentMinute = w.b.minute
 					segmentRecords, segmentBytes = 0, 0
 					rotation.Reset(untilNextMinute(w.now()))
-				} else {
-					recoverAfter = time.Now().Add(w.cfg.RecoveryInterval)
 				}
 			}
 			written := 0
@@ -185,14 +224,12 @@ func (w *Writer) run() {
 					if w.cfg.SyncEveryBatch {
 						written = 0
 					}
-					w.closeFile(current, currentPath, false, currentHasData, 0, 0)
-					current = nil
-					recoverAfter = time.Now().Add(w.cfg.RecoveryInterval)
+					w.closeFile(&current, currentPath, false, currentHasData, 0, 0)
 				} else {
 					writeOK = true
 				}
 			}
-			records, bytes := w.resolve(w.b.lengths, written)
+			records, bytes := w.resolve(w.b.lengths, written, writeOK)
 			// Only complete, healthy batches can end up in a published .log file.
 			if writeOK {
 				segmentRecords += records

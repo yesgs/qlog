@@ -1,14 +1,21 @@
 groups:
   - name: qlog
     rules:
+      - alert: QlogDiskOperationBlocked
+        expr: qlog_io_inflight_seconds > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: 'qlog 磁盘操作阻塞（{{ $labels.instance }}）'
+          description: '日志流 {{ $labels.stream }}（{{ $labels.directory }}）的磁盘操作已超过 3 秒。请检查磁盘延迟和队列积压。'
       - alert: QlogUnresolvedIOFailure
         expr: qlog_failed == 1
         for: 1m
         labels:
           severity: warning
         annotations:
-          summary: 'qlog I/O 故障未恢复（{{ $labels.instance }}）'
-          description: '日志流 {{ $labels.stream }}（{{ $labels.directory }}）的 I/O 故障持续至少 1 分钟；请检查 ERROR 诊断和磁盘状态。'
+          summary: 'qlog 写入故障未恢复（{{ $labels.instance }}）'
+          description: '日志流 {{ $labels.stream }}（{{ $labels.directory }}）故障持续至少 1 分钟。请检查 ERROR 诊断和磁盘状态。若写入协程 panic，需在其退出后重建 Writer。'
       - alert: QlogDroppingRecords
         expr: increase(qlog_stream_failed_records_total[5m]) > 0
         for: 2m

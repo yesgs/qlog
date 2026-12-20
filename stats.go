@@ -1,8 +1,10 @@
 package qlog
 
+import "time"
+
 // Counters count completed Write attempts as logical records.
 // Byte counts use on-disk sizes, including one trailing newline.
-// Accepted includes records discarded on queue overflow. Failed counts these
+// Accepted includes records discarded on overflow or degradation. Failed counts these
 // discards and records the worker could not write. Rejected counts invalid or
 // closed-writer calls that returned an error.
 // Sealed counts records in segments published as .log after sync and close
@@ -30,19 +32,25 @@ type Counters struct {
 // Pending includes both the queue and the batch.
 type Stats struct {
 	Counters
-	QueueRecords      int
-	QueueBytes        int
-	PendingRecords    uint64
-	PendingBytes      uint64
-	IOErrors          uint64 // Counts every I/O error, including failures followed by later recovery.
-	WriteCalls        uint64
-	WriteSeconds      float64
-	SyncCalls         uint64
-	SyncSeconds       float64
-	PartialWriteBytes uint64
-	Closing           bool // Shutdown has stopped admission.
-	Closed            bool // The background worker has exited.
-	Failed            bool // At least one I/O operation has not yet recovered.
+	QueueRecords           int
+	QueueBytes             int
+	PendingRecords         uint64
+	PendingBytes           uint64
+	IOErrors               uint64  // Counts every I/O error, including failures followed by later recovery.
+	IOInflightSeconds      float64 // Elapsed time of the current disk operation, zero when idle.
+	Degraded               bool    // Admission is restricted, including during a recovery attempt.
+	RecoveryAttempts       uint64  // New records used to try a fresh segment after backoff.
+	Recoveries             uint64  // Recovery attempts that successfully wrote their batch.
+	DegradedDroppedRecords uint64  // Records discarded directly at admission while degraded.
+	DiagnosticPanics       uint64  // Panics recovered from ErrorLogger on the reporter goroutine.
+	WriteCalls             uint64
+	WriteSeconds           float64
+	SyncCalls              uint64
+	SyncSeconds            float64
+	PartialWriteBytes      uint64
+	Closing                bool // Shutdown or a worker panic has stopped admission.
+	Closed                 bool // The background worker has exited.
+	Failed                 bool // Unresolved I/O failure or a permanently stopped worker after panic.
 }
 
 // Stats returns a snapshot suitable for health checks and monitoring.
@@ -53,13 +61,21 @@ func (w *Writer) Stats() Stats {
 	s.QueueRecords, s.QueueBytes = w.count, w.used
 	s.PendingRecords = s.AcceptedRecords - s.WrittenRecords - s.FailedRecords
 	s.PendingBytes = s.AcceptedBytes - s.WrittenBytes - s.FailedBytes
-	s.Closing, s.Failed = w.closing, len(w.failures) > 0
+	s.Closing, s.Failed = w.closing, w.firstFailureLocked() != nil
+	s.Degraded = w.recovery.phase != healthy
+	if !w.ioStarted.IsZero() {
+		s.IOInflightSeconds = time.Since(w.ioStarted).Seconds()
+	}
+	if w.diagnostics != nil {
+		s.DiagnosticPanics = w.diagnostics.panics.Load()
+	}
 	s.Closed = w.closed.Load()
 	return s
 }
 
-// Err returns the oldest unresolved I/O failure, or nil. Only success of the
-// same operation clears its failure. The Writer continues accepting records.
+// Err returns ErrWorkerPanic if the worker panicked. Otherwise it returns the
+// oldest unresolved I/O failure, or nil. Only success of the same operation
+// clears its failure. Ordinary I/O failures temporarily restrict admission.
 // Historical errors and discarded records remain in Stats. It is safe concurrently.
 func (w *Writer) Err() error {
 	w.mu.Lock()
@@ -82,7 +98,7 @@ func (w *Writer) recordAttemptLocked(size int, err error) {
 // resolve classifies one batch and returns how many records/bytes were counted
 // as written. The caller decides whether those bytes belong to a segment that
 // can eventually be sealed.
-func (w *Writer) resolve(lengths []int, written int) (records, bytes uint64) {
+func (w *Writer) resolve(lengths []int, written int, writeOK bool) (records, bytes uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	offset := 0
@@ -102,6 +118,9 @@ func (w *Writer) resolve(lengths []int, written int) (records, bytes uint64) {
 	}
 	if err := w.firstFailureLocked(); failed && err != nil {
 		w.queueErrorLocked("discard", err)
+	}
+	if writeOK && w.recovery.phase == recovering {
+		w.recoveredLocked()
 	}
 	return records, bytes
 }

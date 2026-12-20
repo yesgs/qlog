@@ -2,7 +2,7 @@
 
 有界内存、异步批量写、按分钟归档的 Go 日志库。Go 1.26.11+。
 
-默认尽力写入：磁盘满、I/O 错误、权限错误、同步或封存失败都不会终止 Writer。写不出的记录计为失败并输出 ERROR 日志，磁盘恢复后使用新分段继续写入，无需重启服务。队列满时丢弃新记录，业务调用不等待磁盘，也不收到 I/O 错误。
+默认尽力写入。磁盘返回错误后，Writer 会主动丢弃日志，等待后续业务日志触发恢复。即使故障持续一分钟或更久，业务调用也不等待磁盘，队列容量保持固定。磁盘恢复后继续写入新分段，无需重启服务。故障期间的日志可能全部丢失，已丢弃的数据不会补写。
 
 ```text
 BaseDir=/data, Name=request
@@ -26,7 +26,7 @@ if err != nil {
     return err
 }
 
-// 尽力提交：返回后可以复用 data。队列满或后台写失败时可能丢弃。
+// 返回后可以复用 data。队列满、故障降级或后台写失败时可能丢弃。
 if _, err := w.Write(data); err != nil {
     // 这里只返回 ErrClosed / ErrRecordTooLarge 等调用错误。
     // 磁盘错误和队列满由库记录 ERROR 日志及失败计数。
@@ -34,17 +34,17 @@ if _, err := w.Write(data); err != nil {
 }
 
 // 退出：先停止上游生产，再等待队列处理完、关闭文件。
-// I/O 失败仍由 ERROR 日志和 Stats 报告；这里只返回等待超时/取消错误。
+// 普通 I/O 失败由 ERROR 日志和 Stats 报告。写入协程 panic 时返回 ErrWorkerPanic。
 ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 defer cancel()
 return w.Shutdown(ctx)
 ```
 
-`Write` 不等待磁盘或队列空位；队列满时直接丢弃该记录并返回 `len(data), nil`。并发生产者会有短暂互斥锁竞争，它不是 lock-free 接口。需要随业务 context 停止生产时，由调用方在提交前检查取消状态。无需为每条日志创建 goroutine。
+`Write` 不等待磁盘或队列空位；队列满或处于故障降级期时直接丢弃该记录并返回 `len(data), nil`。并发生产者会有短暂互斥锁竞争，它不是 lock-free 接口。需要随业务 context 停止生产时，由调用方在提交前检查取消状态。无需为每条日志创建 goroutine。
 
-**`Write` 返回 `nil` 只表示库处理过这条记录，不表示已入队或已落盘**；`log.Logger`、`slog`、`io.Copy` 等标准库组合器会把它当作写入成功。需要感知丢弃时改用 `TryWrite`：它返回 `(n, Admission, error)`，用 `AdmissionQueued` / `AdmissionDropped` / `AdmissionRejected` 区分入队、队列满丢弃和返回错误的拒绝；丢弃时 `n` 仍是原始输入长度且 `error` 为 `nil`。
+**`Write` 返回 `nil` 只表示库处理过这条记录，不表示已入队或已落盘**；`log.Logger`、`slog`、`io.Copy` 等标准库组合器会把它当作写入成功。需要感知丢弃时改用 `TryWrite`：它返回 `(n, Admission, error)`，用 `AdmissionQueued` / `AdmissionDropped` / `AdmissionRejected` 区分入队、队列满或降级丢弃和返回错误的拒绝；丢弃时 `n` 仍是原始输入长度且 `error` 为 `nil`。
 
-`New` 只校验配置，目录在后台首次打开分段时创建。启动时磁盘不可写也能创建 Writer，后续日志触发恢复尝试。`Name` 必须是有效 UTF-8，最多 177 字节，为完整分段文件名预留空间；不能包含路径分隔符、Windows 保留字符/设备名、控制字符或末尾空格/点。配置不合法仍会返回错误。
+`New` 在创建 Writer 前校验配置，目录在后台首次打开分段时创建。启动时磁盘不可写也能创建 Writer，后续日志触发恢复尝试。`BaseDir` 及其绝对路径必须是有效 UTF-8，确保可以用作 Prometheus 标签。`Name` 必须是有效 UTF-8，最多 177 字节，为完整分段文件名预留空间；不能包含路径分隔符、Windows 保留字符/设备名、控制字符或末尾空格/点。配置不合法仍会返回错误。
 
 每次调用表示**一条日志**，内容中的 LF 原样保留；仅将末尾一个 LF（或 CRLF）规范成 LF，没有末尾 LF 时会补一个。空数据写成空行。记录数按调用次数统计，一条记录可以跨多行，无法仅凭文件中的换行还原记录边界。`Write` 返回值按 `io.Writer` 约定为原始输入长度，metrics 大小按最终写入长度计算，包含 LF。普通多行 `io.Copy` 不适用这个接口。
 
@@ -77,13 +77,13 @@ return w.Shutdown(ctx)
 | `BatchBytes` | 1 MiB | 写盘批次缓冲上限 |
 | `BatchRecords` | 4096 | 每批记录条数上限 |
 | `FlushInterval` | 100 ms | 磁盘跟得上时，低流量的最大合批等待时间 |
-| `RecoveryInterval` | 100 ms | I/O 失败后的冷却时间；冷却期内待写批次丢弃，之后下一批尝试新分段 |
-| `ErrorLogger` | 独立 stderr logger | 可传入 `*slog.Logger` 接收 ERROR 诊断；不能回写到同一个 qlog Writer |
+| `RecoveryInterval` | 100 ms | 首次失败后的等待时间。连续失败时翻倍，默认上限为 1 秒 |
+| `ErrorLogger` | 独立 stderr logger | 接收 ERROR 故障诊断和 INFO 恢复汇总，不能回写到同一个 qlog Writer |
 | `SyncEveryBatch` | false | 是否每批 `fsync` 后才计成功 |
 
 初始化预分配主要数据结构：约 32 MiB 队列 + 1 MiB 批次 + 1056 KiB 元数据，合计约 34 MiB（64 位环境，含每条记录的入队分钟及批次长度数组）。这是库的主要缓冲大小，不是整个进程 RSS 承诺；Go runtime、Prometheus 抓取、调用方及内核页缓存另计。数据不按每条单独分配；错误诊断只保留一份错误样本和累计次数，内存不会随积压持续增加。每个 Writer 一个写入 goroutine 和一个独立诊断 goroutine；写入使用合批和分钟轮转定时器，诊断使用限频定时器，通常仅打开一个日志文件。诊断只保留错误样本和计数，不持有 Writer 的队列、批次缓冲。
 
-配置的队列、批次和记录元数据预分配预算不能超过 1 GiB，否则 `New` 返回错误。预算按 `QueueBytes + BatchBytes + 16 × QueueRecords + 8 × BatchRecords` 计算，在 32 位环境中也采用这个保守口径。该限制用于拒绝过大的配置，不检测剩余内存；多个 Writer、Go runtime 和业务内存仍需由调用方统一规划。
+每个 Writer 的队列、批次和记录元数据预分配预算不能超过 1 GiB，否则 `New` 返回错误。预算按 `QueueBytes + BatchBytes + 16 × QueueRecords + 8 × BatchRecords` 计算，在 32 位环境中也采用这个保守口径。该限制不检测剩余内存。多个 Writer、Go runtime 和业务内存仍需由调用方统一规划。进程内存耗尽等运行时致命错误无法通过 `recover` 处理。
 
 后台先取得队列快照，在锁外扫描记录边界并复制数据，复制完成后再释放队列容量；期间生产者可以追加到未占用区域。`QueueRecords` / `QueueBytes` 包含正在复制但尚未释放的队列记录，`Pending*` 包含全部尚未完成的记录。
 
@@ -91,21 +91,27 @@ return w.Shutdown(ctx)
 
 ## 成功、失败和退出语义
 
-- `Write` 返回成功：库已处理该记录，可能入队，也可能因队列满而丢弃；不是落盘或不丢失的保证。队列满的记录同时计入 `Accepted*` 与 `Failed*`。
+- `Write` 成功返回只表示已处理。队列满、故障冷却及恢复尝试期间直接丢弃的记录都计入 `Accepted*` 与 `Failed*`。
 - 默认 `written_*`：完整记录被 `os.File.Write` 接收，通常进入内核页缓存。轮转和正常退出都会 `fsync`。`sealed_*` 只在分段 `fsync` + `Close` + 发布 `.log` 全部成功后累加，表示已可安全转移的数据。发布后删除 `.active` 名称失败计为清理错误，已发布分段仍计入 `sealed_*`。当前健康分段在封存前也会产生 `written - sealed` 差额。
 - `SyncEveryBatch=true`：当前批次 `fsync` 成功后才增加 `written_*`；代价是吞吐与尾延迟取决于 SSD 的实际同步性能。
 - 打开、写入和同步操作各尝试一次。任何 I/O 错误或短写都会记录 ERROR 并放弃当前操作；库不重试当前批次，也不区分瞬态错误与永久错误。因此短暂故障也可能导致当前记录丢失。
 - 操作失败后，放弃受影响的批次或分段并继续运行。关闭受损分段时不再尝试修复或封存，符合安全条件的空分段被清理，其他 `.active` 留待检查；后续记录使用新分段。同步阶段的 `ENOSPC` / `EDQUOT` 可能表示此前写入的延迟失败，不能靠再一次 `fsync` 成功来证明文件完整。`Close` 始终只调用一次。
-- 每次操作失败后冷却 `RecoveryInterval`，冷却期间 worker 持续取出并丢弃队列中的**所有**批次（不只是故障时的当前批次），直到冷却结束；冷却期间到达的新记录通常会被丢弃，但批次未满且尚未到达 `FlushInterval`／批次上限／分钟边界时，记录可能滞留在批次中，并在冷却结束后或 `Shutdown` 排空时写入新分段。增大 `RecoveryInterval` 仅能减少文件打开尝试频率，不能保留冷却期间的记录以待恢复。冷却结束后由下一批日志触发恢复尝试；无需重新创建 Writer。后续批次的恢复不会补写已失败的记录。
-- 每个 Writer 的 ERROR 日志最多每秒输出一次，后台处理首个错误时输出，关闭后尽力输出尚未输出的汇总；包含目录、日志流、操作、错误样本、事件数和失败计数。I/O 错误与丢弃批次/记录都纳入诊断事件。默认使用独立的 stderr logger，不依赖全局 `slog.Default()`，避免业务把全局 logger 指向 qlog 后形成递归。`ErrorLogger` 可接业务现有的独立日志通道。输出由独立诊断协程完成且不持有队列锁；即使诊断输出阻塞，写入协程仍可恢复写盘，`Shutdown` 也不等待诊断输出。自定义 handler 若永久阻塞，会占用该 Writer 的一个诊断协程直到返回；不会为后续错误创建更多协程或积累错误消息。进程立即退出时，尚未完成的诊断可能丢失。
-- `Err()` / `Stats.Failed` / `qlog_failed` 仅反映当前未恢复的 I/O 故障，不表示 Writer 已终止。打开、写入、同步、关闭、封存分别记录故障，只在对应操作成功后清除；清理操作（空文件 Stat、删除空文件、删除已发布分段的 `.active` 名称）失败是一次性事件，只计入 `IOErrors` 与 ERROR 诊断，不进入未恢复故障状态。写入成功不会清除同步或封存故障；`Err()` 返回最早尚未恢复的错误。历史 `IOErrors`、`FailedRecords` 和 `FailedBytes` 永久累计。`WriteCalls` / `SyncCalls` 统计实际调用次数，耗时不包含故障冷却。
+- 打开、写入、同步、关闭或封存失败时，Writer 进入降级状态。已经排队的记录一次性计入失败，当前批次按实际写入结果结算。新记录在入口直接丢弃，不复制内容、不唤醒写入协程。超长记录和关闭后的调用仍按正常校验规则拒绝。
+- 默认连续失败后分别等待 100、200、400、800 毫秒，随后每次等待 1 秒。若显式设置的 `RecoveryInterval` 大于 1 秒，始终按该值等待。冷却结束后的第一条有效记录立即触发新分段写入，不等待凑满批次。尝试完成前，其他新记录仍会被丢弃。没有业务日志时不会创建文件，`Shutdown` 也不会为重试而等待。
+- 恢复记录写入成功后重新正常接收日志，退避时间重置。启用 `SyncEveryBatch` 时还须本批同步成功。若此前有同步、关闭或封存失败，对应故障要等同类操作成功才能清除。因此 `qlog_degraded` 恢复为 0 时，`qlog_failed` 仍可能为 1。
+- 若底层 I/O 调用一直阻塞，单个写入协程会等待它返回。队列积满后丢弃新记录。阻塞解除后根据操作结果继续写入或进入降级。默认 1 秒是退避上限，实际恢复时间还取决于下一条业务日志到达时间和磁盘响应时间。
+- 每次进入降级时立即安排 ERROR 诊断，持续故障期间有新错误时每 10 秒汇总一次，退出时尽力输出剩余汇总。恢复后输出 INFO，包含降级持续秒数 `degraded_seconds`、丢弃条数 `failed_records` 和字节数 `failed_bytes`。入口直接丢弃只累计计数，不逐条产生日志。自定义 `ErrorLogger` 需要开启 INFO 才能看到恢复信息。
+- 默认使用独立的 stderr logger。诊断协程不持有队列锁，写盘及 `Shutdown` 均不等待日志处理器。处理器阻塞时，待报告的多次恢复合并为一份汇总，`recoveries` 表示次数。进程立即退出时，尚未完成的诊断可能丢失。
+- 诊断协程捕获 `ErrorLogger` 调用中的 panic，丢弃本次诊断，继续限频处理后续事件。`Stats.DiagnosticPanics` 和 `qlog_diagnostic_panics_total` 统计捕获次数。Unix 默认诊断通过临时文件描述符写入 stderr，管道断开时放弃输出，不改变应用的信号处理。自定义 handler 需自行处理断管、主动退出及其另起协程中的异常。
+- `Err()`、`Stats.Failed` 和 `qlog_failed` 反映未恢复的 I/O 故障或写入协程 panic。正常运行时，打开、写入、同步、关闭、封存分别记录故障，只在对应操作成功后清除。`Err()` 返回最早尚未恢复的错误。清理操作（空文件 Stat、删除空文件、删除已发布分段的 `.active` 名称）失败只计入 `IOErrors` 与 ERROR 诊断。历史 `IOErrors`、`FailedRecords` 和 `FailedBytes` 永久累计。`WriteCalls` / `SyncCalls` 统计实际调用次数，耗时不包含故障冷却。
+- 写入协程发生 panic 时，该 Writer 永久停止接收记录，后续写入返回 `ErrClosed`。尚未确认的批次和队列记录全部计入失败，尽力关闭活动文件，不再尝试封存。`Err()` 和已完成的 `Shutdown` 优先返回 `ErrWorkerPanic`。请检查 `last_operation=worker` 的错误日志，等待旧 Writer 退出后再创建新实例。
 - 短写/部分写不续写剩余字节，也不重放已写前缀。默认模式只把完整前缀记录计为成功，剩余整条计为失败；`failed_bytes_total` 为失败记录的完整逻辑大小。严格同步模式下，写入或同步失败的整个批次计为失败。`partial_write_bytes_total` 累计异常写调用报告的字节数，非法计数限制在本次请求长度范围内，但不作为记录成功的依据。
 - 故障记录不会自动补回，故障 `.active` 不会自动续写或发布，失败计数也不代表磁盘上绝对没有相关字节。默认模式在轮转或退出时同步/关闭失败，不倒扣之前的 write 成功计数，应结合 ERROR 日志和 `IOErrors` 检查。
-- `Shutdown` 是停止 Writer 的正常入口，可重复、可并发调用；传入 nil context 返回 `ErrNilContext` 且不会停止 Writer。I/O 故障不通过其返回值传播；只有调用方 context 超时/取消会返回错误。超时只停止当前调用等待，后台继续处理，可再次调用等待完成。操作系统阻塞中的 write/fsync 无法被 context 安全中断。诊断输出独立收尾，库不会等待 handler 返回。
+- `Shutdown` 是停止 Writer 的正常入口，可重复、可并发调用。传入 nil context 返回 `ErrNilContext` 且不会停止 Writer。普通 I/O 故障不通过其返回值传播。context 超时或取消只停止当前调用等待，返回对应的 context 错误，后台继续处理，可再次调用等待完成。操作系统阻塞中的 write/fsync 无法被 context 安全中断。诊断输出独立收尾，库不会等待 handler 返回。
 - 配置不合法、单条记录超长、显式关闭后调用仍返回错误。`Shutdown` 保留 context，用于限制关闭等待时间。
 - 异步内存队列不提供进程崩溃/SIGKILL 前未落盘数据的保证。新文件及目录项的突然断电持久性还涉及父目录 fsync，本库不提供跨断电事务承诺。
 
-`Stats.Closing` 表示已停止接收新记录，`Stats.Closed` 表示写入协程已完成排空和文件关闭处理；关闭排空期间可能同时出现 `Closing=true`、`Closed=false` 和非零 `PendingRecords`。关闭时的 I/O 失败仍须检查 `Failed` 和 `IOErrors`，`Closed` 不保证所有文件封存成功。
+`Stats.Closing` 表示已停止接收新记录，`Stats.Closed` 表示写入协程已退出。关闭排空期间可能同时出现 `Closing=true`、`Closed=false` 和非零 `PendingRecords`。关闭时的故障仍须检查 `Err()`、`Failed` 和 `IOErrors`，`Closed` 不保证所有文件封存成功。
 
 需要可靠投递的审计/交易数据不应依赖此尽力写入模式。使用失败计数和 ERROR 诊断监控丢失情况。
 
@@ -124,11 +130,15 @@ records 与 bytes 均满足上述关系。`received` 在每次调用完成入队
 
 ```go
 registry := prometheus.NewRegistry()
-registry.MustRegister(
+for _, collector := range []prometheus.Collector{
     qlog.NewCollector(w),
     collectors.NewGoCollector(),
     collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-)
+} {
+    if err := registry.Register(collector); err != nil {
+        return err
+    }
+}
 mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 ```
 
@@ -139,11 +149,16 @@ mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 | 指标名称 | 含义 |
 |---|---|
 | `qlog_stream_received_records_total`, `qlog_stream_received_bytes_total` | 输入日志条数/大小 |
-| `qlog_stream_accepted_records_total`, `qlog_stream_accepted_bytes_total` | 已处理条数/大小，含队列满丢弃 |
+| `qlog_stream_accepted_records_total`, `qlog_stream_accepted_bytes_total` | 已处理条数/大小，含队列满及降级丢弃 |
 | `qlog_stream_written_records_total`, `qlog_stream_written_bytes_total` | 写成功条数/大小 |
 | `qlog_stream_sealed_records_total`, `qlog_stream_sealed_bytes_total` | 已发布为 `.log`、可安全转移的条数/大小 |
-| `qlog_stream_failed_records_total`, `qlog_stream_failed_bytes_total` | 队列满、冷却期丢弃及后台写失败的条数/大小 |
+| `qlog_stream_failed_records_total`, `qlog_stream_failed_bytes_total` | 队列满、降级丢弃及后台写失败的条数/大小 |
 | `qlog_stream_rejected_records_total`, `qlog_stream_rejected_bytes_total` | 已关闭或非法输入等返回错误的条数/大小 |
+| `qlog_degraded` | 降级等待或正在尝试恢复时为 1 |
+| `qlog_recovery_attempts_total` | 冷却后用新日志尝试恢复的次数，不含首次失败 |
+| `qlog_recoveries_total` | 恢复成功次数 |
+| `qlog_degraded_dropped_records_total` | 降级期间在入口直接丢弃的记录数，已计入 `qlog_stream_failed_records_total` |
+| `qlog_io_inflight_seconds` | 当前磁盘操作已经持续的秒数，空闲时为 0 |
 
 查看日志流的每秒写入速率：
 
@@ -159,6 +174,8 @@ rate(qlog_stream_written_bytes_total{stream="request"}[1m])
 其他指标包含队列条数/大小、未完成条数/大小、I/O 错误、写盘/同步调用数及总耗时。CPU 使用 `rate(process_cpu_seconds_total[1m])`（占用的 CPU 核数）；内存使用 `process_resident_memory_bytes` / `go_memstats_heap_alloc_bytes`。进程指标属于整个应用，不是单独某个 Writer。
 
 直接导入 [`monitoring/grafana-dashboard.json`](monitoring/grafana-dashboard.json)，选择 Prometheus 数据源、directory 和 stream；包含流级速率、丢弃速率与丢弃率、队列使用率、已封存速率、进程内存/CPU、队列、I/O 错误以及未恢复故障状态。Prometheus 示例配置 [`monitoring/prometheus.yml`](monitoring/prometheus.yml) 加载同目录的 [`qlog-alerts.yml`](monitoring/qlog-alerts.yml)：`qlog_failed == 1` 持续 1 分钟后触发 `QlogUnresolvedIOFailure`，恢复为 0 后解除，空闲时仍保留故障告警；`qlog_stream_failed_records_total` 在 5 分钟内有增长并持续 2 分钟触发 `QlogDroppingRecords`（覆盖队列满、冷却期丢弃和写失败）；`qlog_queue_bytes / qlog_queue_capacity_bytes > 0.9` 持续 5 分钟触发 `QlogQueueNearCapacity`。告警通知路由由使用方的 Alertmanager 配置。
+
+`QlogDiskOperationBlocked` 在采样到 `qlog_io_inflight_seconds > 3` 时触发，操作完成并再次采样后解除。示例配置每 5 秒抓取和评估一次，短暂阻塞可能落在两次采样之间。
 
 多个实例应使用不同目录，不能共同写同一目录。
 

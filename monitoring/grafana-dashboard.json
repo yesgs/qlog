@@ -610,7 +610,7 @@
     {
       "id": 15,
       "type": "stat",
-      "title": "未恢复 I/O 故障",
+      "title": "未恢复的写入故障",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -799,6 +799,164 @@
           "refId": "A",
           "expr": "rate(qlog_stream_sealed_records_total{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}[$__rate_interval])",
           "legendFormat": "{{directory}} / {{stream}} / {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "降级状态",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 80
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "qlog_degraded{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}",
+          "legendFormat": "降级 {{directory}} / {{stream}} / {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "磁盘操作持续时间",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 80
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "qlog_io_inflight_seconds{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}",
+          "legendFormat": "耗时 {{directory}} / {{stream}} / {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "恢复尝试和成功次数 / 秒",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 88
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(qlog_recovery_attempts_total{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}[$__rate_interval])",
+          "legendFormat": "尝试 {{directory}} / {{stream}} / {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(qlog_recoveries_total{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}[$__rate_interval])",
+          "legendFormat": "成功 {{directory}} / {{stream}} / {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "降级期间直接丢弃条数 / 秒",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 88
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(qlog_degraded_dropped_records_total{job=~\"$job\",directory=~\"$directory\",stream=~\"$stream\"}[$__rate_interval])",
+          "legendFormat": "丢弃 {{directory}} / {{stream}} / {{instance}}"
         }
       ],
       "fieldConfig": {

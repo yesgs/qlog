@@ -11,6 +11,57 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+func checkPanicMetrics(t *testing.T, w *Writer, failed, diagnosticPanics float64) {
+	t.Helper()
+	registry := prometheus.NewPedanticRegistry()
+	if err := registry.Register(NewCollector(w)); err != nil {
+		t.Fatal(err)
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotFailed, gotPanics float64 = -1, -1
+	for _, family := range families {
+		switch family.GetName() {
+		case "qlog_failed":
+			gotFailed = family.Metric[0].GetGauge().GetValue()
+		case "qlog_diagnostic_panics_total":
+			gotPanics = family.Metric[0].GetCounter().GetValue()
+		}
+	}
+	if gotFailed != failed || gotPanics != diagnosticPanics {
+		t.Fatalf("qlog_failed=%g, diagnostic_panics_total=%g, want %g and %g", gotFailed, gotPanics, failed, diagnosticPanics)
+	}
+}
+
+func TestCollectorReportsInvalidDescriptors(t *testing.T) {
+	w := newTestWriter(t, testConfig(t), time.Now, openLogFile)
+	c := NewCollector(w)
+	failure := errors.New("invalid descriptor")
+	bad := prometheus.NewInvalidDesc(failure)
+	c.counters[0].stream, c.scalars[0].desc = bad, bad
+	if err := prometheus.NewRegistry().Register(c); !errors.Is(err, failure) {
+		t.Fatalf("registration error: %v", err)
+	}
+	// A direct Collect call bypasses registry validation.
+	ch := make(chan prometheus.Metric, len(c.counters)+len(c.scalars))
+	c.Collect(ch)
+	close(ch)
+	invalid := 0
+	for m := range ch {
+		if m.Desc() == bad {
+			if err := m.Write(nil); !errors.Is(err, failure) {
+				t.Fatalf("metric error: %v", err)
+			}
+			invalid++
+		}
+	}
+	if invalid != 2 {
+		t.Fatalf("got %d invalid metrics, want 2", invalid)
+	}
+}
+
 func TestCollectorReportsIOFailure(t *testing.T) {
 	failure := errors.New("disk failure")
 	file := &testFile{writeFn: func([]byte) (int, error) { return 0, failure }}

@@ -24,6 +24,10 @@ var (
 // ErrNilContext reports a Shutdown call without a context.
 var ErrNilContext = errors.New("qlog: nil shutdown context")
 
+// ErrWorkerPanic reports a permanent failure of the background writer.
+// Err and Shutdown return it until the caller replaces the Writer.
+var ErrWorkerPanic = errors.New("qlog: writer stopped after a worker panic")
+
 const (
 	// Keep one Writer's preallocated buffers within a bounded budget. This is a
 	// configuration guard, not a promise about total process memory.
@@ -40,6 +44,7 @@ const (
 // The directory BaseDir/Name must have only one active Writer, across processes.
 // Preallocated payload and metadata buffers are limited to 1 GiB per Writer.
 type Config struct {
+	// BaseDir and its absolute path must be valid UTF-8 for metric labels.
 	BaseDir string
 	// Name is a valid UTF-8 path component of at most 177 bytes. Windows reserved
 	// characters/device names, control characters and trailing dots/spaces are invalid.
@@ -57,23 +62,26 @@ type Config struct {
 	BatchRecords int
 	// FlushInterval is the maximum batching delay when the disk keeps up (default 100ms).
 	FlushInterval time.Duration
-	// RecoveryInterval is the cooldown before opening a new segment after an
-	// I/O failure (default 100ms). Batches during cooldown drop. Failed operations
-	// are never retried; subsequent batches attempt recovery after the cooldown.
+	// RecoveryInterval sets the initial delay after I/O failure (default 100ms).
+	// Repeated failures double it up to max(1s, RecoveryInterval). Only the first
+	// new record after the delay attempts recovery. Failed records are not replayed.
 	RecoveryInterval time.Duration
-	// ErrorLogger receives rate-limited ERROR diagnostics from a dedicated reporter.
+	// ErrorLogger receives rate-limited ERROR diagnostics and INFO recovery summaries.
 	// Nil uses a separate stderr logger, independent of slog.Default().
 	// Writing and Shutdown do not wait for this logger. A blocked handler can
 	// retain its one reporter goroutine until it returns, but not payload buffers.
+	// A handler panic drops that diagnostic and increments Stats.DiagnosticPanics.
 	// A custom logger must not write back into this Writer.
 	//
 	// Emitted log fields (subject to handler formatting):
 	//   - last_operation: the operation of the most recent diagnostic event
-	//     (open/write/sync/close/seal/cleanup/enqueue/discard); events across
+	//     (open/write/sync/close/seal/cleanup/enqueue/discard/worker); events across
 	//     different operations in the same emit window are not enumerated.
 	//   - diagnostic_events: count of diagnostic events since the previous emit.
 	//   - cumulative_failed_records / cumulative_failed_bytes: lifetime totals
-	//     at emit time, not per-window deltas.
+	//     at the last sampled error.
+	//   - INFO: recoveries, degraded_seconds, failed_records and failed_bytes
+	//     summarize one or more completed periods of degraded admission.
 	ErrorLogger *slog.Logger
 	// Location controls file names. Nil uses time.Local.
 	Location *time.Location
@@ -83,8 +91,8 @@ type Config struct {
 }
 
 func (c Config) normalized() (Config, error) {
-	if c.BaseDir == "" || strings.ContainsRune(c.BaseDir, 0) || !validName(c.Name) {
-		return c, errors.New("qlog: BaseDir and a portable single-component Name are required")
+	if c.BaseDir == "" || strings.ContainsRune(c.BaseDir, 0) || !utf8.ValidString(c.BaseDir) || !validName(c.Name) {
+		return c, errors.New("qlog: a UTF-8 BaseDir and a portable single-component Name are required")
 	}
 	if c.QueueBytes == 0 {
 		c.QueueBytes = 32 << 20
@@ -114,7 +122,7 @@ func (c Config) normalized() (Config, error) {
 		c.Location = time.Local
 	}
 	if c.ErrorLogger == nil {
-		c.ErrorLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+		c.ErrorLogger = slog.New(slog.NewTextHandler(diagnosticStderr{os.Stderr}, nil))
 	}
 	if c.QueueBytes < 1 || c.QueueRecords < 1 || c.MaxRecordBytes < 1 || c.BatchBytes < c.MaxRecordBytes || c.QueueBytes < c.MaxRecordBytes || c.FlushInterval < 0 || c.BatchRecords < 1 {
 		return c, errors.New("qlog: positive limits required; MaxRecordBytes must fit QueueBytes and BatchBytes; BatchRecords must be positive")
@@ -136,6 +144,9 @@ func (c Config) normalized() (Config, error) {
 	absolute, err := filepath.Abs(c.BaseDir)
 	if err != nil {
 		return c, fmt.Errorf("qlog: resolve directory: %w", err)
+	}
+	if !utf8.ValidString(absolute) {
+		return c, errors.New("qlog: absolute BaseDir must be valid UTF-8")
 	}
 	c.BaseDir = absolute
 	return c, nil
