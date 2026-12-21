@@ -1,6 +1,11 @@
 package qlog
 
-import "time"
+import (
+	"time"
+
+	"github.com/yesgs/qlog/internal/diagnostic"
+	"github.com/yesgs/qlog/internal/segment"
+)
 
 type writerPhase uint8
 
@@ -20,14 +25,6 @@ type recoveryState struct {
 	failedRecords, failedBytes uint64
 }
 
-func nextBackoff(initial, previous time.Duration) time.Duration {
-	// Respect an explicitly configured minimum longer than the default cap.
-	if previous == 0 || initial >= time.Second {
-		return initial
-	}
-	return min(2*previous, time.Second)
-}
-
 // Share one backoff across disk errors and worker panics. An error followed
 // by a panic in the same cleanup must not double a still-active delay.
 func (w *Writer) backoffLocked(phase writerPhase) {
@@ -38,7 +35,7 @@ func (w *Writer) backoffLocked(phase writerPhase) {
 		r.failedRecords, r.failedBytes = w.stats.FailedRecords, w.stats.FailedBytes
 	}
 	if r.phase != degraded || !now.Before(r.next) {
-		r.delay = nextBackoff(w.cfg.RecoveryInterval, r.delay)
+		r.delay = segment.NextBackoff(w.cfg.RecoveryInterval, r.delay)
 		r.next = now.Add(r.delay)
 	}
 	r.phase = phase
@@ -64,10 +61,10 @@ func (w *Writer) recoveredLocked() {
 	r := &w.recovery
 	w.workerErr = nil
 	w.stats.Recoveries++
-	w.diagnostics.recovered(recoveryReport{
-		duration: time.Since(r.since),
-		records:  w.stats.FailedRecords - r.failedRecords,
-		bytes:    w.stats.FailedBytes - r.failedBytes,
+	w.diagnostics.Recovered(diagnostic.Recovery{
+		Duration: time.Since(r.since),
+		Records:  w.stats.FailedRecords - r.failedRecords,
+		Bytes:    w.stats.FailedBytes - r.failedBytes,
 	})
 	*r = recoveryState{}
 }

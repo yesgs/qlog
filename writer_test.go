@@ -48,7 +48,7 @@ func shutdown(t testing.TB, w *Writer) error {
 func awaitDiagnostics(t *testing.T, w *Writer) {
 	t.Helper()
 	select {
-	case <-w.diagnostics.done:
+	case <-w.diagnostics.Done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("diagnostics did not finish")
 	}

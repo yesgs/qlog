@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/yesgs/qlog/internal/diagnostic"
 )
 
 func TestDiagnosticStderrKeepsOriginalPipe(t *testing.T) {
@@ -18,9 +20,9 @@ func TestDiagnosticStderrKeepsOriginalPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
-	defer writer.Close()
-	sink := diagnosticStderr{writer}
+	defer func() { _ = reader.Close() }()
+	defer func() { _ = writer.Close() }()
+	sink := diagnostic.Stderr{File: writer}
 	if _, err := sink.Write([]byte("one")); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +70,7 @@ func TestBrokenStderrPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
+	defer func() { _ = writer.Close() }()
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}

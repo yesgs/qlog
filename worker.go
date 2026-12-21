@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"time"
+
+	"github.com/yesgs/qlog/internal/segment"
 )
 
 type batch struct {
@@ -108,7 +110,7 @@ func (w *Writer) closeFile(current *diskFile, path string, healthy, hasData bool
 	}
 	if healthy {
 		if err := w.runIO(func() error { return w.seal(path) }); err != nil {
-			var cleanupErr *sealCleanupError
+			var cleanupErr *segment.CleanupError
 			if !errors.As(err, &cleanupErr) {
 				w.recordIOError("seal", err)
 				return false
@@ -156,7 +158,7 @@ func (w *Writer) failWorker(cause any) {
 // its timers and file ownership before the same goroutine attempts a restart.
 func (w *Writer) run() {
 	defer func() {
-		close(w.diagnostics.stop)
+		close(w.diagnostics.Stop)
 		w.closed.Store(true)
 		close(w.done)
 	}()

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/yesgs/qlog/internal/diagnostic"
 )
 
 type record struct {
@@ -46,7 +48,7 @@ type Writer struct {
 	open        openFunc
 	seal        func(string) error
 	id          string
-	diagnostics *diagnostics
+	diagnostics *diagnostic.Reporter
 	// b is preallocated within the per-Writer budget and owned by run.
 	// The budget cannot prevent a process-wide out-of-memory failure.
 	b        batch
@@ -76,7 +78,7 @@ func newWriter(cfg Config, now func() time.Time, open openFunc, seal func(string
 		now: now, open: open, seal: seal, id: fmt.Sprintf("%x", id),
 		b: batch{data: make([]byte, 0, cfg.BatchBytes), lengths: make([]int, 0, cfg.BatchRecords)},
 	}
-	w.diagnostics = newDiagnostics(cfg.ErrorLogger, dir, cfg.Name)
+	w.diagnostics = diagnostic.New(cfg.ErrorLogger, dir, cfg.Name)
 	go w.run()
 	return w, nil
 }

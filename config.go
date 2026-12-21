@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
+
+	"github.com/yesgs/qlog/internal/diagnostic"
+	"github.com/yesgs/qlog/internal/segment"
 )
 
 // Admission errors do not transfer ownership of the record to the writer.
@@ -122,7 +124,7 @@ func (c Config) normalized() (Config, error) {
 		c.Location = time.Local
 	}
 	if c.ErrorLogger == nil {
-		c.ErrorLogger = slog.New(slog.NewTextHandler(diagnosticStderr{os.Stderr}, nil))
+		c.ErrorLogger = slog.New(slog.NewTextHandler(diagnostic.Stderr{File: os.Stderr}, nil))
 	}
 	if c.QueueBytes < 1 || c.QueueRecords < 1 || c.MaxRecordBytes < 1 || c.BatchBytes < c.MaxRecordBytes || c.QueueBytes < c.MaxRecordBytes || c.FlushInterval < 0 || c.BatchRecords < 1 {
 		return c, errors.New("qlog: positive limits required; MaxRecordBytes must fit QueueBytes and BatchBytes; BatchRecords must be positive")
@@ -152,40 +154,4 @@ func (c Config) normalized() (Config, error) {
 	return c, nil
 }
 
-func validName(name string) bool {
-	if name == "" || len(name) > maxNameBytes || !utf8.ValidString(name) || strings.ContainsAny(name, `/\\:*?"<>|`) {
-		return false
-	}
-	if strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
-		return false
-	}
-	for _, r := range name {
-		// Reject all Unicode "Other" categories: control (Cc), format (Cf),
-		// surrogate (Cs), private use (Co) and unassigned (Cn). Using IsControl
-		// alone would miss Cf characters such as zero-width space (U+200B) and
-		// BOM (U+FEFF) that are invisible in directory listings and unreachable
-		// on Windows and some SMB mounts.
-		if unicode.Is(unicode.C, r) {
-			return false
-		}
-	}
-	base, _, _ := strings.Cut(name, ".")
-	base = strings.ToUpper(strings.TrimRight(base, " "))
-	switch base {
-	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
-		return false
-	}
-	// Windows reserves COM1–COM9, LPT1–LPT9 and their Unicode superscript
-	// equivalents (¹²³). A range check on the suffix avoids enumerating each
-	// digit; superscripts are listed explicitly because they fall outside ASCII.
-	if strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT") {
-		suffix := base[3:]
-		if len(suffix) == 1 && suffix[0] >= '1' && suffix[0] <= '9' {
-			return false
-		}
-		if suffix == "¹" || suffix == "²" || suffix == "³" {
-			return false
-		}
-	}
-	return true
-}
+func validName(name string) bool { return segment.ValidName(name, maxNameBytes) }

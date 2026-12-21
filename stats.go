@@ -71,7 +71,7 @@ func (w *Writer) Stats() Stats {
 		s.IOInflightSeconds = time.Since(w.ioStarted).Seconds()
 	}
 	if w.diagnostics != nil {
-		s.DiagnosticPanics = w.diagnostics.panics.Load()
+		s.DiagnosticPanics = w.diagnostics.Panics.Load()
 	}
 	s.Closed = w.closed.Load()
 	return s

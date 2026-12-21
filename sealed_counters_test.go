@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/yesgs/qlog/internal/segment"
 )
 
 // Healthy run: sealed counters must equal written counters and the bytes
@@ -53,7 +55,7 @@ func TestSealedCountersIncludePublicationWithCleanupFailure(t *testing.T) {
 		if err := os.Link(path, strings.TrimSuffix(path, ".active")); err != nil {
 			return err
 		}
-		return &sealCleanupError{err: &os.PathError{Op: "remove", Path: path, Err: syscall.EIO}}
+		return &segment.CleanupError{Err: &os.PathError{Op: "remove", Path: path, Err: syscall.EIO}}
 	})
 	if err != nil {
 		t.Fatal(err)

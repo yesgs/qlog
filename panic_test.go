@@ -96,7 +96,7 @@ func TestWorkerPanicResolvesBatchAndQueue(t *testing.T) {
 	select {
 	case <-w.done:
 		t.Fatal("restart signalled final shutdown")
-	case <-w.diagnostics.done:
+	case <-w.diagnostics.Done:
 		t.Fatal("restart stopped diagnostics")
 	default:
 	}
